@@ -223,3 +223,10 @@ playwright/.cache/
 # 其他
 *.pid
 *.sock
+
+# Local runtime session cookies (never commit real sessions)
+data/sessions/douyin_cookies.json
+data/*.db
+data/*.png
+data/*.html
+logs/*.log

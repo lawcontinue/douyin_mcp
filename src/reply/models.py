@@ -262,7 +262,7 @@ class ReplyStats(BaseModel):
 
 class BatchReplyRequest(BaseModel):
     """批量回复请求模型"""
-    comment_ids: List[int] = Field(..., min_items=1, max_items=50, description="评论ID列表")
+    comment_ids: List[int] = Field(..., min_length=1, max_length=50, description="评论ID列表")
     account_id: int = Field(..., description="账号ID")
     reply_type: ReplyType = Field(default=ReplyType.AUTO, description="回复类型")
     template_id: Optional[int] = Field(None, description="指定模板ID")
@@ -272,5 +272,5 @@ class BatchReplyRequest(BaseModel):
 class TemplateTestRequest(BaseModel):
     """模板测试请求模型"""
     template_id: int = Field(..., description="模板ID")
-    test_comments: List[str] = Field(..., min_items=1, max_items=10, description="测试评论列表")
+    test_comments: List[str] = Field(..., min_length=1, max_length=10, description="测试评论列表")
     variables: Optional[Dict[str, str]] = Field(None, description="测试变量值")

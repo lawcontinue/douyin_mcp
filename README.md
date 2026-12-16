@@ -51,7 +51,7 @@ AI集成：OpenAI API + Anthropic Claude
 ## 📁 项目结构
 
 ```
-douyin-lawyer-mcp/
+douyin_mcp/
 ├── src/
 │   ├── core/                 # 核心MCP服务
 │   ├── auth/                 # 账号管理
@@ -83,8 +83,8 @@ douyin-lawyer-mcp/
 
 1. **克隆项目**
 ```bash
-git clone https://github.com/lawyer-mcp/douyin-comment-mcp.git
-cd douyin-comment-mcp
+git clone https://github.com/lawcontinue/douyin_mcp.git
+cd douyin_mcp
 ```
 
 2. **创建虚拟环境**
@@ -217,16 +217,14 @@ templates = {
 
 ## 🧪 测试
 
+本仓库目前提供不依赖数据库/网络/浏览器的 import 与工具注册冒烟测试：
+
 ```bash
-# 运行所有测试
-pytest
-
-# 运行特定测试
-pytest tests/test_auth.py
-
-# 生成覆盖率报告
-pytest --cov=src tests/
+pip install -r requirements.txt
+pytest tests/test_smoke.py -q
 ```
+
+（完整的认证/监测/回复集成测试与平台发送器不在本仓库范围内。）
 
 ## 🤝 贡献指南
 
@@ -238,14 +236,11 @@ pytest --cov=src tests/
 
 ## 📄 许可证
 
-本项目基于 MIT 许可证 - 查看 [LICENSE](LICENSE) 文件了解详情。
+本项目基于 GNU General Public License v3.0 许可证 - 查看 [LICENSE](LICENSE) 文件了解详情。
 
 ## 📞 支持与反馈
 
-- 📧 邮箱: support@lawyer-mcp.com
-- 💬 微信群: [扫码加入]
-- 🐛 Bug报告: [GitHub Issues](https://github.com/lawyer-mcp/douyin-comment-mcp/issues)
-- 📖 文档: [在线文档](https://docs.lawyer-mcp.com)
+- 🐛 Bug报告: [GitHub Issues](https://github.com/lawcontinue/douyin_mcp/issues)
 
 ## 🙏 致谢
 
@@ -258,3 +253,8 @@ pytest --cov=src tests/
 ---
 
 ⭐ 如果这个项目对您有帮助，请给我们一个星标！
+
+
+---
+
+> 历史开发状态报告已归档至 [`docs/status-archive/`](docs/status-archive/)。

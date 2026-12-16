@@ -7,7 +7,7 @@ name = "douyin-lawyer-mcp"
 version = "1.0.0"
 description = "抖音律师MCP工具 - 自动评论监测与智能回复系统"
 authors = [
-    {name = "Lawyer MCP Team", email = "team@lawyer-mcp.com"}
+    {name = "Zeyu Zhang", email = "411947628@qq.com"}
 ]
 license = {file = "LICENSE"}
 readme = "README.md"
@@ -15,7 +15,7 @@ requires-python = ">=3.9"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Legal Professionals",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
@@ -78,10 +78,9 @@ ai = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/lawyer-mcp/douyin-comment-mcp"
-Documentation = "https://docs.lawyer-mcp.com"
-Repository = "https://github.com/lawyer-mcp/douyin-comment-mcp.git"
-"Bug Tracker" = "https://github.com/lawyer-mcp/douyin-comment-mcp/issues"
+Homepage = "https://github.com/lawcontinue/douyin_mcp"
+Repository = "https://github.com/lawcontinue/douyin_mcp"
+"Bug Tracker" = "https://github.com/lawcontinue/douyin_mcp/issues"
 
 [project.scripts]
 douyin-mcp = "src.core.main:main"
