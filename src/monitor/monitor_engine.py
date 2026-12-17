@@ -26,6 +26,7 @@ from ..auth.browser_manager import BrowserManager
 from ..config.database import get_db
 from ..config.redis_config import get_redis
 from ..config.settings import settings
+from ..core.web_client import DouyinWebClient
 
 
 class MonitorEngine:
@@ -258,157 +259,121 @@ class MonitorEngine:
             raise
     
     async def _get_latest_videos(self, task: MonitorTask, db: AsyncSession) -> List[VideoData]:
-        """获取最新视频列表"""
+        """获取最新视频列表（走网页内部 API；DOM 抓取已随前端改版失效）"""
+        page = None
         try:
-            # 创建新页面
             page = await self.browser_manager.context.new_page()
-            
-            # 访问用户主页（这里需要根据实际账号信息构建URL）
-            await page.goto(f"https://www.douyin.com/user/self", wait_until="networkidle")
-            
-            # 检查登录状态
-            if "passport" in page.url:
+            # 内部接口要求同源上下文 + 登录 cookie，因此先落地到站内页面
+            await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)
+
+            web = DouyinWebClient(page)
+            profile = await web.get_user_profile()
+            sec_uid = profile.get("sec_uid")
+            if not sec_uid:
                 raise LoginRequiredError(task.account_id)
-            
-            # 获取视频列表
-            video_elements = await page.query_selector_all('.video-item, .aweme-item')
-            videos = []
-            
-            for element in video_elements:
-                try:
-                    # 提取视频信息
-                    video_link = await element.query_selector('a')
-                    if video_link:
-                        video_url = await video_link.get_attribute('href')
-                        if video_url:
-                            video_id = self._extract_video_id(video_url)
-                            
-                            # 检查视频是否已存在
-                            existing_video = await db.execute(
-                                select(VideoData).where(VideoData.video_id == video_id)
-                            )
-                            if existing_video.scalar_one_or_none():
-                                continue
-                            
-                            # 获取视频标题和统计数据
-                            title_element = await element.query_selector('.title, .desc')
-                            title = await title_element.inner_text() if title_element else ""
-                            
-                            # 创建新视频记录
-                            video = VideoData(
-                                monitor_task_id=task.id,
-                                video_id=video_id,
-                                video_url=video_url,
-                                title=title,
-                                is_monitored=True,
-                                last_monitored_at=datetime.utcnow()
-                            )
-                            
-                            db.add(video)
-                            videos.append(video)
-                            
-                except Exception as e:
-                    logger.warning(f"解析视频元素失败: {e}")
+
+            payload = await web.list_user_videos(sec_uid, count=task.max_videos_per_check)
+            raw_videos = web.normalize_videos(payload)
+
+            videos: List[VideoData] = []
+            for item in raw_videos:
+                video_id = str(item.get("aweme_id") or "")
+                if not video_id:
                     continue
-            
+
+                existing_video = await db.execute(
+                    select(VideoData).where(VideoData.video_id == video_id)
+                )
+                if existing_video.scalar_one_or_none():
+                    continue
+
+                video = VideoData(
+                    monitor_task_id=task.id,
+                    video_id=video_id,
+                    video_url=item.get("video_url") or f"https://www.douyin.com/video/{video_id}",
+                    title=item.get("desc") or "",
+                    author_name=item.get("author_name") or "",
+                    view_count=item.get("play_count") or 0,
+                    comment_count=item.get("comment_count") or 0,
+                    like_count=item.get("like_count") or 0,
+                    is_monitored=True,
+                    last_monitored_at=datetime.utcnow(),
+                )
+                db.add(video)
+                videos.append(video)
+
             await db.commit()
-            await page.close()
-            
             logger.info(f"获取到 {len(videos)} 个新视频")
             return videos
-            
+
         except Exception as e:
-            if 'page' in locals():
-                await page.close()
             logger.error(f"获取视频列表失败: {e}")
             raise ScrapingError(f"获取视频列表失败: {e}")
+        finally:
+            if page and not page.is_closed():
+                await page.close()
     
     async def _check_video_comments(self, task: MonitorTask, video: VideoData, db: AsyncSession) -> None:
-        """检查视频评论"""
+        """检查视频评论（走网页内部 API；DOM 选择器已随前端改版失效）"""
+        page = None
         try:
             page = await self.browser_manager.context.new_page()
-            await page.goto(video.video_url, wait_until="networkidle")
-            
-            # 等待评论加载
-            await page.wait_for_selector('.comment-list, .comments', timeout=10000)
-            
-            # 获取评论列表
-            comment_elements = await page.query_selector_all('.comment-item, .comment')
-            
-            for element in comment_elements:
-                try:
-                    # 提取评论信息
-                    content_element = await element.query_selector('.comment-text, .content')
-                    if not content_element:
-                        continue
-                    
-                    content = await content_element.inner_text()
-                    content = content.strip()
-                    
-                    # 过滤评论
-                    if not self._should_process_comment(content, task):
-                        continue
-                    
-                    # 获取评论ID
-                    comment_id = await element.get_attribute('data-id')
-                    if not comment_id:
-                        comment_id = f"comment_{hash(content)}_{int(datetime.now().timestamp())}"
-                    
-                    # 检查评论是否已存在
-                    existing_comment = await db.execute(
-                        select(CommentData).where(CommentData.comment_id == comment_id)
-                    )
-                    if existing_comment.scalar_one_or_none():
-                        continue
-                    
-                    # 获取评论者信息
-                    author_element = await element.query_selector('.author, .username')
-                    author_name = await author_element.inner_text() if author_element else "未知用户"
-                    
-                    # 获取点赞数
-                    like_element = await element.query_selector('.like-count, .digg-count')
-                    like_count = 0
-                    if like_element:
-                        like_text = await like_element.inner_text()
-                        like_count = self._parse_count(like_text)
-                    
-                    # 分类评论
-                    category = self._classify_comment(content, task.keywords or [])
-                    keywords_matched = self._extract_matched_keywords(content, task.keywords or [])
-                    
-                    # 创建评论记录
-                    comment = CommentData(
-                        monitor_task_id=task.id,
-                        video_id=video.id,
-                        comment_id=comment_id,
-                        content=content,
-                        comment_type=CommentType.COMMENT.value,
-                        author_name=author_name,
-                        like_count=like_count,
-                        category=category,
-                        keywords_matched=keywords_matched,
-                        is_processed=False,
-                        comment_time=datetime.utcnow()
-                    )
-                    
-                    db.add(comment)
-                    
-                    # 更新任务统计
-                    if task.id in self._task_stats:
-                        self._task_stats[task.id]["comments_found"] += 1
-                    
-                except Exception as e:
-                    logger.warning(f"解析评论失败: {e}")
+            await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)
+
+            web = DouyinWebClient(page)
+            payload = await web.list_comments(video.video_id, count=50)
+            raw_comments = web.normalize_comments(payload)
+
+            for item in raw_comments:
+                content = (item.get("content") or "").strip()
+                if not content:
                     continue
-            
+                if not self._should_process_comment(content, task):
+                    continue
+
+                comment_id = str(item.get("comment_id") or "")
+                if not comment_id:
+                    comment_id = f"comment_{hash(content)}_{int(datetime.now().timestamp())}"
+
+                existing_comment = await db.execute(
+                    select(CommentData).where(CommentData.comment_id == comment_id)
+                )
+                if existing_comment.scalar_one_or_none():
+                    continue
+
+                category = self._classify_comment(content, task.keywords or [])
+                keywords_matched = self._extract_matched_keywords(content, task.keywords or [])
+
+                comment = CommentData(
+                    monitor_task_id=task.id,
+                    video_id=video.id,
+                    comment_id=comment_id,
+                    content=content,
+                    comment_type=CommentType.COMMENT.value,
+                    author_name=item.get("author_name") or "未知用户",
+                    author_id=item.get("author_id") or "",
+                    like_count=item.get("like_count") or 0,
+                    reply_count=item.get("reply_count") or 0,
+                    category=category,
+                    keywords_matched=keywords_matched,
+                    is_processed=False,
+                    comment_time=datetime.utcnow(),
+                )
+                db.add(comment)
+
+                if task.id in self._task_stats:
+                    self._task_stats[task.id]["comments_found"] += 1
+
             await db.commit()
-            await page.close()
-            
+
         except Exception as e:
-            if 'page' in locals():
-                await page.close()
             logger.error(f"检查视频评论失败: {e}")
             raise ScrapingError(f"检查视频评论失败: {e}")
+        finally:
+            if page and not page.is_closed():
+                await page.close()
     
     async def _check_private_messages(self, task: MonitorTask, db: AsyncSession) -> None:
         """检查私信消息"""

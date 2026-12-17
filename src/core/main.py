@@ -106,6 +106,7 @@ async def register_tools() -> None:
     from src.reply.tools import register_reply_tools
     from src.analytics.tools import register_analytics_tools
     from src.content.tools import register_content_tools
+    from src.core.web_tools import register_web_tools
     
     # 注册各模块工具
     await register_auth_tools()
@@ -113,6 +114,7 @@ async def register_tools() -> None:
     await register_reply_tools()
     await register_analytics_tools()
     await register_content_tools()
+    await register_web_tools()
 
 
 async def cleanup_services() -> None:

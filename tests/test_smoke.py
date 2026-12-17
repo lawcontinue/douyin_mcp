@@ -58,3 +58,17 @@ def test_reply_tokenize_helpers():
     assert _match_template([t1, t2], _C("legal", "x")).category == "legal"
     assert _match_template([t1, t2], _C(None, "合同问题")).category == "legal"
     assert _render_template("hi {keyword}", _C("legal", "x")).startswith("hi ")
+
+
+def test_web_tools_register():
+    from src.core.tool_registry import tool_registry
+    from src.core.web_tools import register_web_tools
+
+    asyncio.run(register_web_tools())
+    for required in (
+        "douyin_web_user_profile",
+        "douyin_web_list_videos",
+        "douyin_web_list_comments",
+        "douyin_cli_capability_check",
+    ):
+        assert required in tool_registry.tools, required

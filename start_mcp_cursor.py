@@ -29,11 +29,15 @@ async def register_all_tools():
     from src.analytics.tools import register_analytics_tools
     await register_analytics_tools()
     print("分析工具注册成功")
-    
+
     from src.content.tools import register_content_tools
     await register_content_tools()
     print("内容工具注册成功")
-    
+
+    from src.core.web_tools import register_web_tools
+    await register_web_tools()
+    print("网页直连工具注册成功")
+
     from src.core.tool_registry import tool_registry
     print(f"总共注册了 {len(tool_registry.tools)} 个工具")
 

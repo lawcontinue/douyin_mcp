@@ -48,6 +48,13 @@ async def register_all_tools():
             print("内容工具注册成功")
         except Exception as e:
             print(f"内容工具注册失败: {e}")
+
+        try:
+            from src.core.web_tools import register_web_tools
+            await register_web_tools()
+            print("网页直连工具注册成功")
+        except Exception as e:
+            print(f"网页直连工具注册失败: {e}")
         
         # 显示注册的工具数量
         from src.core.tool_registry import tool_registry

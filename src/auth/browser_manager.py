@@ -155,42 +155,55 @@ class BrowserManager:
         
         return page
     
+    # 登录弹窗内二维码元素（2026-12 抖音网页版结构；旧版 .login-qrcode 已失效）
+    _QR_MODAL_SELECTOR = "#douyin_login_comp_scan_code_qrcode img"
+    _LOGIN_BUTTON_SELECTOR = "button:has-text('登录')"
+
     async def get_qrcode(self) -> Dict[str, Any]:
-        """获取登录二维码"""
+        """获取登录二维码（首页登录弹窗流程）"""
         try:
             await self._ensure_initialized()
-            
+
             # 创建新的登录页面
             page = await self._create_login_page()
-            
-            # 访问抖音登录页
-            await page.goto("https://www.douyin.com/passport/web/login/", wait_until="networkidle")
-            
-            # 等待二维码加载
-            await page.wait_for_selector('.login-qrcode img', timeout=10000)
-            
-            # 获取二维码图片
-            qr_element = await page.query_selector('.login-qrcode img')
+
+            # 访问抖音首页；未登录时右上角出现「登录」按钮，点击后弹出扫码登录窗
+            await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(4000)
+
+            login_btn = page.locator(self._LOGIN_BUTTON_SELECTOR)
+            if await login_btn.count() == 0:
+                raise LoginError("未找到登录入口按钮（可能已登录或页面改版）")
+            await login_btn.first.click(force=True, timeout=8000)
+
+            # 二维码为弹窗内 base64 PNG，通常在点击后 8~10 秒才渲染出来
+            await page.wait_for_selector(self._QR_MODAL_SELECTOR, timeout=20000)
+
+            qr_element = await page.query_selector(self._QR_MODAL_SELECTOR)
             if not qr_element:
                 raise LoginError("未找到二维码元素")
-            
+
             qr_src = await qr_element.get_attribute('src')
             if not qr_src:
                 raise LoginError("二维码图片链接为空")
-            
+
             # 生成唯一ID
             qr_uuid = f"qr_{int(datetime.now().timestamp() * 1000)}"
-            
+
+            # 保存二维码 PNG 到本地，便于展示给用户扫码
+            qr_image_path = self._save_qr_image(qr_src, qr_uuid)
+
             # 保存页面引用用于状态检查
             self._login_pages[qr_uuid] = page
-            
+
             return {
                 "success": True,
                 "qr_code_url": qr_src,
+                "qr_image_path": qr_image_path,
                 "qr_uuid": qr_uuid,
                 "message": "二维码获取成功"
             }
-            
+
         except Exception as e:
             logger.error(f"获取二维码失败: {e}")
             if 'page' in locals():
@@ -199,9 +212,26 @@ class BrowserManager:
                 "success": False,
                 "message": f"获取二维码失败: {e}"
             }
-    
+
+    @staticmethod
+    def _save_qr_image(qr_src: str, qr_uuid: str) -> Optional[str]:
+        """把二维码 data URL / URL 保存为本地 PNG；失败返回 None"""
+        try:
+            storage_dir = "data/sessions"
+            os.makedirs(storage_dir, exist_ok=True)
+            path = os.path.join(storage_dir, f"{qr_uuid}.png")
+            if qr_src.startswith("data:"):
+                _, b64 = qr_src.split(",", 1)
+                with open(path, "wb") as f:
+                    f.write(base64.b64decode(b64))
+                return os.path.abspath(path)
+            return None
+        except Exception as e:
+            logger.warning(f"保存二维码图片失败: {e}")
+            return None
+
     async def check_qrcode_status(self, qr_uuid: str) -> Dict[str, Any]:
-        """检查二维码状态"""
+        """检查二维码状态（首页登录弹窗流程）"""
         try:
             page = self._login_pages.get(qr_uuid)
             if not page or page.is_closed():
@@ -209,59 +239,50 @@ class BrowserManager:
                     "status": "expired",
                     "message": "二维码已过期"
                 }
-            
-            # 检查页面状态
-            try:
-                # 等待页面变化，短时间检查
-                await page.wait_for_function(
-                    "document.querySelector('.login-qrcode-status') !== null || window.location.href.includes('douyin.com')",
-                    timeout=1000
-                )
-            except:
-                # 超时表示还在等待扫码
-                pass
-            
-            # 检查是否扫码成功跳转
-            current_url = page.url
-            if "douyin.com" in current_url and "passport" not in current_url:
+
+            # 登录成功信号：context 中出现 sessionid / sid_tt cookie
+            cookies = await page.context.cookies()
+            names = {c.get("name") for c in cookies}
+            if "sessionid" in names or "sid_tt" in names:
                 # 登录成功，获取cookie
-                cookies = await page.context.cookies()
                 await self._save_login_cookies(cookies)
-                
+
                 # 清理页面
                 await page.close()
                 if qr_uuid in self._login_pages:
                     del self._login_pages[qr_uuid]
-                
+
                 return {
                     "status": "confirmed",
                     "message": "登录成功",
                     "cookies": cookies
                 }
-            
-            # 检查二维码状态
-            status_element = await page.query_selector('.login-qrcode-status')
-            if status_element:
-                status_text = await status_element.inner_text()
-                if "已扫码" in status_text or "确认" in status_text:
-                    return {
-                        "status": "scanned",
-                        "message": "已扫码，请在手机上确认登录"
-                    }
-                elif "过期" in status_text or "失效" in status_text:
-                    await page.close()
-                    if qr_uuid in self._login_pages:
-                        del self._login_pages[qr_uuid]
-                    return {
-                        "status": "expired",
-                        "message": "二维码已过期"
-                    }
-            
+
+            # 检查弹窗状态文案（已扫码/确认/过期）
+            try:
+                status_text = await page.inner_text("#douyin_login_comp_scan_code")
+            except Exception:
+                status_text = ""
+
+            if "已扫码" in status_text or "确认登录" in status_text:
+                return {
+                    "status": "scanned",
+                    "message": "已扫码，请在手机上确认登录"
+                }
+            if "过期" in status_text or "失效" in status_text or "刷新" in status_text:
+                await page.close()
+                if qr_uuid in self._login_pages:
+                    del self._login_pages[qr_uuid]
+                return {
+                    "status": "expired",
+                    "message": "二维码已过期"
+                }
+
             return {
                 "status": "waiting",
                 "message": "等待扫码"
             }
-            
+
         except Exception as e:
             logger.error(f"检查二维码状态失败: {e}")
             return {
