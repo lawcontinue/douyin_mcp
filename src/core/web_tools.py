@@ -70,14 +70,25 @@ def run_cli(args: List[str], timeout: int = 60) -> Dict[str, Any]:
     out = proc.stdout.strip()
     if not out:
         return {"ok": False, "error": (proc.stderr or "无输出")[:200]}
-    # CLI 可能先打印自动升级提示，取最后一个 JSON 起始位置
-    idx = out.find("{")
-    if idx < 0:
-        return {"ok": False, "error": out[:200]}
-    try:
-        return json.loads(out[idx:])
-    except json.JSONDecodeError:
-        return {"ok": False, "error": out[idx:][:200]}
+    # 逐行从后往前解析最后一个 JSON 对象，兼容首尾升级提示/日志噪声
+    lines = out.splitlines()
+    for i in range(len(lines) - 1, -1, -1):
+        line = lines[i].strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                pass
+    # 兜底：从最后一个 { 开始尝试 raw_decode，兼容多行 JSON + 尾部提示
+    idx = out.rfind("{")
+    if idx >= 0:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(out[idx:])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return {"ok": False, "error": out[:200]}
 
 
 async def web_user_profile() -> Dict[str, Any]:

@@ -3,8 +3,9 @@
 """
 
 import asyncio
+import hashlib
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any, Set
 from urllib.parse import urlparse, parse_qs
 
@@ -23,6 +24,7 @@ from .exceptions import (
     ScrapingError, RateLimitExceededError, LoginRequiredError
 )
 from ..auth.browser_manager import BrowserManager
+from ..auth.models import AccountStatus, DouyinAccount
 from ..config.database import get_db
 from ..config.redis_config import get_redis
 from ..config.settings import settings
@@ -225,53 +227,85 @@ class MonitorEngine:
                 await asyncio.sleep(60)  # 出错后等待1分钟再重试
     
     async def _execute_monitor_check(self, task: MonitorTask, db: AsyncSession) -> None:
-        """执行一次监测检查"""
+        """执行一次监测检查（自动加载登录态；复用同一页面客户端）"""
         logger.info(f"执行监测检查: {task.task_name}")
-        
+        page = None
+
         try:
-            # 初始化浏览器
-            await self.browser_manager.initialize()
-            
-            # 获取账号最新视频
+            # 加载已保存的登录 Cookie（douyin_login 扫码成功后落盘的会话）
+            login_result = await self.browser_manager.login_with_cookies()
+            if not login_result.get("success"):
+                raise LoginRequiredError(f"{task.account_id}: {login_result.get('message')}")
+
+            page = await self.browser_manager.context.new_page()
+            await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)
+            web = DouyinWebClient(page)
+
+            # 获取账号最新视频（含存量视频，确保新评论能被检查）
             if task.monitor_videos:
-                videos = await self._get_latest_videos(task, db)
-                
+                videos = await self._get_latest_videos(task, db, web=web)
+
                 # 检查视频评论
                 if task.monitor_comments:
                     for video in videos[:task.max_videos_per_check]:
-                        await self._check_video_comments(task, video, db)
+                        await self._check_video_comments(task, video, db, web=web)
                         await asyncio.sleep(6)  # 避免请求过频
-            
+
             # 检查私信（如果启用）
             if task.monitor_messages:
                 await self._check_private_messages(task, db)
-            
+
             # 检查@提及（如果启用）
             if task.monitor_mentions:
                 await self._check_mentions(task, db)
-            
+
             # 更新统计
             if task.id in self._task_stats:
                 self._task_stats[task.id]["errors"] = 0  # 重置错误计数
-            
+
         except Exception as e:
             logger.error(f"监测检查失败 {task.id}: {e}")
             raise
-    
-    async def _get_latest_videos(self, task: MonitorTask, db: AsyncSession) -> List[VideoData]:
-        """获取最新视频列表（走网页内部 API；DOM 抓取已随前端改版失效）"""
+        finally:
+            if page and not page.is_closed():
+                await page.close()
+
+    async def _get_latest_videos(
+        self, task: MonitorTask, db: AsyncSession, web: Optional[DouyinWebClient] = None
+    ) -> List[VideoData]:
+        """获取最新视频列表（含已入库存量视频，供本轮评论检查）"""
         page = None
         try:
-            page = await self.browser_manager.context.new_page()
-            # 内部接口要求同源上下文 + 登录 cookie，因此先落地到站内页面
-            await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(2000)
+            if web is None:
+                page = await self.browser_manager.context.new_page()
+                await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2000)
+                web = DouyinWebClient(page)
 
-            web = DouyinWebClient(page)
             profile = await web.get_user_profile()
             sec_uid = profile.get("sec_uid")
             if not sec_uid:
                 raise LoginRequiredError(task.account_id)
+
+            # 校验当前登录态与任务所属账号一致，防止多账号串号
+            account = (
+                await db.execute(select(DouyinAccount).where(DouyinAccount.id == task.account_id))
+            ).scalar_one_or_none()
+            if account:
+                bound_sec_uid = (account.session_data or {}).get("sec_uid") or ""
+                if bound_sec_uid and bound_sec_uid != sec_uid:
+                    raise ScrapingError(
+                        f"账号不匹配：任务账号 {task.account_id} 绑定的是其他抖音账号，"
+                        "请为该账号重新扫码登录后再启动监测"
+                    )
+                if not bound_sec_uid:
+                    if account.status != AccountStatus.ACTIVE.value:
+                        raise LoginRequiredError(f"{task.account_id}: 账号尚未登录绑定")
+                    account.session_data = {**(account.session_data or {}), "sec_uid": sec_uid}
+                    if profile.get("nickname"):
+                        account.nickname = profile["nickname"]
+                    db.add(account)
 
             payload = await web.list_user_videos(sec_uid, count=task.max_videos_per_check)
             raw_videos = web.normalize_videos(payload)
@@ -282,10 +316,22 @@ class MonitorEngine:
                 if not video_id:
                     continue
 
-                existing_video = await db.execute(
-                    select(VideoData).where(VideoData.video_id == video_id)
-                )
-                if existing_video.scalar_one_or_none():
+                # 按 (任务, 作品) 维度查找；已入库视频更新统计并继续参与本轮评论检查
+                existing_video = (
+                    await db.execute(
+                        select(VideoData).where(
+                            VideoData.monitor_task_id == task.id,
+                            VideoData.video_id == video_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing_video:
+                    existing_video.view_count = item.get("play_count") or 0
+                    existing_video.comment_count = item.get("comment_count") or 0
+                    existing_video.like_count = item.get("like_count") or 0
+                    existing_video.author_id = item.get("author_id") or existing_video.author_id
+                    existing_video.last_monitored_at = datetime.utcnow()
+                    videos.append(existing_video)
                     continue
 
                 video = VideoData(
@@ -294,6 +340,7 @@ class MonitorEngine:
                     video_url=item.get("video_url") or f"https://www.douyin.com/video/{video_id}",
                     title=item.get("desc") or "",
                     author_name=item.get("author_name") or "",
+                    author_id=item.get("author_id") or "",
                     view_count=item.get("play_count") or 0,
                     comment_count=item.get("comment_count") or 0,
                     like_count=item.get("like_count") or 0,
@@ -304,7 +351,7 @@ class MonitorEngine:
                 videos.append(video)
 
             await db.commit()
-            logger.info(f"获取到 {len(videos)} 个新视频")
+            logger.info(f"获取到 {len(videos)} 个视频（含存量复查）")
             return videos
 
         except Exception as e:
@@ -313,16 +360,19 @@ class MonitorEngine:
         finally:
             if page and not page.is_closed():
                 await page.close()
-    
-    async def _check_video_comments(self, task: MonitorTask, video: VideoData, db: AsyncSession) -> None:
-        """检查视频评论（走网页内部 API；DOM 选择器已随前端改版失效）"""
+
+    async def _check_video_comments(
+        self, task: MonitorTask, video: VideoData, db: AsyncSession, web: Optional[DouyinWebClient] = None
+    ) -> None:
+        """检查视频评论（按任务维度去重，记录真实发布时间）"""
         page = None
         try:
-            page = await self.browser_manager.context.new_page()
-            await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(2000)
+            if web is None:
+                page = await self.browser_manager.context.new_page()
+                await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2000)
+                web = DouyinWebClient(page)
 
-            web = DouyinWebClient(page)
             payload = await web.list_comments(video.video_id, count=50)
             raw_comments = web.normalize_comments(payload)
 
@@ -335,16 +385,29 @@ class MonitorEngine:
 
                 comment_id = str(item.get("comment_id") or "")
                 if not comment_id:
-                    comment_id = f"comment_{hash(content)}_{int(datetime.now().timestamp())}"
+                    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+                    comment_id = f"comment_{digest}"
 
-                existing_comment = await db.execute(
-                    select(CommentData).where(CommentData.comment_id == comment_id)
-                )
-                if existing_comment.scalar_one_or_none():
+                existing_comment = (
+                    await db.execute(
+                        select(CommentData).where(
+                            CommentData.monitor_task_id == task.id,
+                            CommentData.comment_id == comment_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if existing_comment:
                     continue
 
                 category = self._classify_comment(content, task.keywords or [])
                 keywords_matched = self._extract_matched_keywords(content, task.keywords or [])
+
+                ts = item.get("create_time")
+                comment_time = (
+                    datetime.fromtimestamp(int(ts), tz=timezone.utc).replace(tzinfo=None)
+                    if ts
+                    else datetime.utcnow()
+                )
 
                 comment = CommentData(
                     monitor_task_id=task.id,
@@ -359,7 +422,7 @@ class MonitorEngine:
                     category=category,
                     keywords_matched=keywords_matched,
                     is_processed=False,
-                    comment_time=datetime.utcnow(),
+                    comment_time=comment_time,
                 )
                 db.add(comment)
 

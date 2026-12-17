@@ -33,16 +33,42 @@ try:
     print(f"🔧 环境: {settings.ENVIRONMENT}")
     print(f"🔧 调试模式: {settings.DEBUG}")
     print(f"🔧 API地址: {settings.API_HOST}:{settings.API_PORT}")
-    
+
+    # 初始化数据库并注册全部工具（否则启动后工具数为 0）
+    import asyncio
+    from src.config.database import db_config
+    from src.auth.tools import register_auth_tools
+    from src.monitor.tools import register_monitor_tools
+    from src.reply.tools import register_reply_tools
+    from src.analytics.tools import register_analytics_tools
+    from src.content.tools import register_content_tools
+    from src.core.web_tools import register_web_tools
+
+    async def _init_and_register():
+        db_config.initialize()
+        await db_config.create_tables()
+        for register in (
+            register_auth_tools,
+            register_monitor_tools,
+            register_reply_tools,
+            register_analytics_tools,
+            register_content_tools,
+            register_web_tools,
+        ):
+            await register()
+
+    asyncio.run(_init_and_register())
+    print("✅ 全部工具注册完成")
+
     print("\n🚀 正在启动MCP服务器...")
     
     # 启动服务器
     import uvicorn
     uvicorn.run(
-        "src.core.mcp_server:mcp_server.app",
+        mcp_server.app,
         host=settings.API_HOST,
         port=settings.API_PORT,
-        reload=settings.DEBUG,
+        reload=False,
         log_level="info" if settings.DEBUG else "warning"
     )
     

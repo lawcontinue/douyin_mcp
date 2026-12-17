@@ -15,6 +15,25 @@ from src.config.database import db_config
 from src.config.settings import settings
 from loguru import logger
 
+async def _migrate_legacy_unique_indexes():
+    """将旧版单列唯一索引（全局唯一）无损升级为 (monitor_task_id, id) 复合唯一索引"""
+    if not settings.DATABASE_URL.startswith("sqlite"):
+        return
+    from sqlalchemy import text
+
+    async with db_config.engine.begin() as conn:
+        for old_idx, new_idx, table, cols in (
+            ("ix_video_data_video_id", "uq_video_task", "video_data", "(monitor_task_id, video_id)"),
+            ("ix_comment_data_comment_id", "uq_comment_task", "comment_data", "(monitor_task_id, comment_id)"),
+        ):
+            row = await conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE type='index' AND name=:n"), {"n": old_idx}
+            )
+            sql = row.scalar_one_or_none()
+            if sql and "UNIQUE" in sql.upper():
+                await conn.execute(text(f"DROP INDEX IF EXISTS {old_idx}"))
+            await conn.execute(text(f"CREATE UNIQUE INDEX IF NOT EXISTS {new_idx} ON {table} {cols}"))
+
 async def init_database():
     """初始化数据库"""
     try:
@@ -23,8 +42,9 @@ async def init_database():
         # 初始化数据库连接
         db_config.initialize()
         
-        # 创建所有表
+        # 创建所有表并执行索引迁移
         await db_config.create_tables()
+        await _migrate_legacy_unique_indexes()
         
         print("数据库初始化完成")
         

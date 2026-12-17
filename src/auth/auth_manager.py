@@ -228,7 +228,8 @@ class AuthManager:
                 success=True,
                 message="请使用抖音APP扫描二维码登录",
                 qr_code_url=qr_result["qr_code_url"],
-                qr_uuid=qr_uuid
+                qr_uuid=qr_uuid,
+                qr_image_path=qr_result.get("qr_image_path"),
             )
             
         except Exception as e:
@@ -244,6 +245,8 @@ class AuthManager:
             qr_data = await redis.get(f"qr_code:{qr_uuid}")
             
             if not qr_data:
+                # Redis 过期也要清理浏览器登录页与临时二维码
+                await self.browser_manager._cleanup_login_page(qr_uuid)
                 return QRCodeStatus(
                     status="expired",
                     message="二维码已过期"
@@ -253,14 +256,29 @@ class AuthManager:
             browser_status = await self.browser_manager.check_qrcode_status(qr_uuid)
             
             if browser_status["status"] == "confirmed":
-                # 登录成功，创建会话
+                # 登录成功，校验扫码账号与目标账号绑定关系
                 account_id = qr_data["account_id"]
+                user_info = browser_status.get("user_info") or {}
+                logged_sec_uid = user_info.get("sec_uid") or ""
+                account = await self.get_account_by_id(account_id, db)
+                if not account:
+                    raise AccountNotFoundError(str(account_id))
+                bound_sec_uid = (account.session_data or {}).get("sec_uid") or ""
+                if bound_sec_uid and logged_sec_uid and bound_sec_uid != logged_sec_uid:
+                    await self.browser_manager._cleanup_login_page(qr_uuid)
+                    return QRCodeStatus(
+                        status="error",
+                        message="扫码登录的抖音账号与目标账号不一致，已拒绝绑定"
+                    )
+
                 session_token = await self._create_login_session(
                     account_id, "qrcode", db
                 )
                 
-                # 更新账号状态
-                await self._update_account_login_status(account_id, db)
+                # 更新账号状态并绑定 sec_uid
+                await self._update_account_login_status(
+                    account_id, db, sec_uid=logged_sec_uid, nickname=user_info.get("nickname")
+                )
                 
                 # 清理二维码缓存
                 await redis.delete(f"qr_code:{qr_uuid}")
@@ -365,20 +383,25 @@ class AuthManager:
             logger.error(f"创建会话失败: {e}")
             raise SessionError(f"创建会话失败: {e}")
     
-    async def _update_account_login_status(self, account_id: int, db: AsyncSession) -> None:
-        """更新账号登录状态"""
+    async def _update_account_login_status(
+        self, account_id: int, db: AsyncSession, sec_uid: str = "", nickname: str = ""
+    ) -> None:
+        """更新账号登录状态，并记录抖音 sec_uid 绑定关系"""
         try:
             now = datetime.utcnow()
-            await db.execute(
-                update(DouyinAccount)
-                .where(DouyinAccount.id == account_id)
-                .values(
-                    status=AccountStatus.ACTIVE.value,
-                    last_login_at=now,
-                    last_active_at=now,
-                    updated_at=now
-                )
-            )
+            values: Dict[str, Any] = {
+                "status": AccountStatus.ACTIVE.value,
+                "last_login_at": now,
+                "last_active_at": now,
+                "updated_at": now,
+            }
+            if nickname:
+                values["nickname"] = nickname
+            if sec_uid:
+                account = await self.get_account_by_id(account_id, db)
+                if account:
+                    values["session_data"] = {**(account.session_data or {}), "sec_uid": sec_uid}
+            await db.execute(update(DouyinAccount).where(DouyinAccount.id == account_id).values(**values))
             await db.commit()
             
         except Exception as e:

@@ -45,7 +45,8 @@ async def login_douyin_account(
                         "success": result.success,
                         "message": result.message,
                         "qr_code_url": result.qr_code_url,
-                        "qr_uuid": result.qr_uuid
+                        "qr_uuid": result.qr_uuid,
+                        "qr_image_path": result.qr_image_path,
                     }
             
             elif login_type == "password":

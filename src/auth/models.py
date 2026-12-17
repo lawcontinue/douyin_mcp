@@ -182,6 +182,7 @@ class LoginResponse(BaseModel):
     session_token: Optional[str] = None
     qr_code_url: Optional[str] = None
     qr_uuid: Optional[str] = None
+    qr_image_path: Optional[str] = None
     expires_at: Optional[datetime] = None
 
 

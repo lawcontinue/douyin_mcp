@@ -28,6 +28,7 @@ class BrowserManager:
         self.playwright = None
         self._initialized = False
         self._login_pages: Dict[str, Page] = {}  # 存储登录页面
+        self._login_page_meta: Dict[str, Dict[str, Any]] = {}  # 登录页创建时间/基线Cookie/QR路径
         
     async def initialize(self) -> None:
         """初始化浏览器"""
@@ -96,11 +97,10 @@ class BrowserManager:
     async def cleanup(self) -> None:
         """清理浏览器资源"""
         try:
-            # 关闭所有登录页面
-            for page in self._login_pages.values():
-                if not page.is_closed():
-                    await page.close()
-            self._login_pages.clear()
+            # 关闭所有登录页面并清理临时二维码
+            for qr_uuid in list(self._login_pages.keys()):
+                await self._cleanup_login_page(qr_uuid)
+            self._login_page_meta.clear()
             
             if self.page and not self.page.is_closed():
                 await self.page.close()
@@ -158,11 +158,53 @@ class BrowserManager:
     # 登录弹窗内二维码元素（2026-12 抖音网页版结构；旧版 .login-qrcode 已失效）
     _QR_MODAL_SELECTOR = "#douyin_login_comp_scan_code_qrcode img"
     _LOGIN_BUTTON_SELECTOR = "button:has-text('登录')"
+    _SESSION_COOKIE_NAMES = ("sessionid", "sid_tt", "sessionid_ss")
+    _QR_TTL_SECONDS = 300
+
+    @classmethod
+    def _session_cookie_map(cls, cookies: List[Dict]) -> Dict[str, str]:
+        return {
+            c.get("name"): str(c.get("value") or "")
+            for c in cookies
+            if c.get("name") in cls._SESSION_COOKIE_NAMES and c.get("value")
+        }
+
+    async def _clear_session_cookies(self) -> None:
+        """清理 context 中残留的登录 Cookie，避免未扫码即凭旧 Cookie 误判成功"""
+        if not self.context:
+            return
+        try:
+            # Playwright >= 1.43 支持按 name 清理
+            for name in self._SESSION_COOKIE_NAMES:
+                await self.context.clear_cookies(name=name)
+        except TypeError:
+            await self.context.clear_cookies()
+        except Exception as e:
+            logger.warning(f"清理残留登录 Cookie 失败: {e}")
+            await self.context.clear_cookies()
+
+    async def _cleanup_login_page(self, qr_uuid: str) -> None:
+        """关闭登录页并删除临时二维码图片"""
+        page = self._login_pages.pop(qr_uuid, None)
+        if page and not page.is_closed():
+            try:
+                await page.close()
+            except Exception:
+                pass
+        meta = self._login_page_meta.pop(qr_uuid, None)
+        if meta and meta.get("qr_image_path") and os.path.exists(meta["qr_image_path"]):
+            try:
+                os.remove(meta["qr_image_path"])
+            except Exception as e:
+                logger.warning(f"删除临时二维码失败: {e}")
 
     async def get_qrcode(self) -> Dict[str, Any]:
-        """获取登录二维码（首页登录弹窗流程）"""
+        """获取登录二维码（首页登录弹窗流程；先隔离旧登录态）"""
+        page = None
         try:
             await self._ensure_initialized()
+            await self._clear_session_cookies()
+            baseline_session = self._session_cookie_map(await self.context.cookies())
 
             # 创建新的登录页面
             page = await self._create_login_page()
@@ -190,11 +232,16 @@ class BrowserManager:
             # 生成唯一ID
             qr_uuid = f"qr_{int(datetime.now().timestamp() * 1000)}"
 
-            # 保存二维码 PNG 到本地，便于展示给用户扫码
+            # 保存二维码 PNG 到本地（权限收紧），便于展示给用户扫码
             qr_image_path = self._save_qr_image(qr_src, qr_uuid)
 
-            # 保存页面引用用于状态检查
+            # 保存页面引用与基线用于状态检查
             self._login_pages[qr_uuid] = page
+            self._login_page_meta[qr_uuid] = {
+                "created_at": datetime.now(),
+                "baseline_session": baseline_session,
+                "qr_image_path": qr_image_path,
+            }
 
             return {
                 "success": True,
@@ -206,16 +253,27 @@ class BrowserManager:
 
         except Exception as e:
             logger.error(f"获取二维码失败: {e}")
-            if 'page' in locals():
+            msg = str(e)
+            if page:
+                frame_urls = [f.url for f in page.frames]
+                if any(
+                    ("rc-verifycenter" in u) or ("rmc-nocaptcha" in u) or ("verify" in u)
+                    for u in frame_urls
+                ):
+                    msg = (
+                        "触发抖音风控验证（rmc-nocaptcha），headless 模式无法出码；"
+                        "请设置 BROWSER_HEADLESS=false 使用有头模式完成验证后重试"
+                    )
+            if page and not page.is_closed():
                 await page.close()
             return {
                 "success": False,
-                "message": f"获取二维码失败: {e}"
+                "message": f"获取二维码失败: {msg}"
             }
 
     @staticmethod
     def _save_qr_image(qr_src: str, qr_uuid: str) -> Optional[str]:
-        """把二维码 data URL / URL 保存为本地 PNG；失败返回 None"""
+        """把二维码 data URL 保存为本地 PNG；失败返回 None"""
         try:
             storage_dir = "data/sessions"
             os.makedirs(storage_dir, exist_ok=True)
@@ -224,39 +282,70 @@ class BrowserManager:
                 _, b64 = qr_src.split(",", 1)
                 with open(path, "wb") as f:
                     f.write(base64.b64decode(b64))
+                BrowserManager._restrict_file_permissions(path)
                 return os.path.abspath(path)
             return None
         except Exception as e:
             logger.warning(f"保存二维码图片失败: {e}")
             return None
 
-    async def check_qrcode_status(self, qr_uuid: str) -> Dict[str, Any]:
-        """检查二维码状态（首页登录弹窗流程）"""
+    @staticmethod
+    def _restrict_file_permissions(path: str) -> None:
+        """收紧本地敏感文件权限（仅当前用户可读）"""
         try:
-            page = self._login_pages.get(qr_uuid)
-            if not page or page.is_closed():
-                return {
-                    "status": "expired",
-                    "message": "二维码已过期"
-                }
+            os.chmod(path, 0o600)
+            if os.name == "nt":
+                import subprocess
+                user = os.environ.get("USERNAME")
+                if user:
+                    subprocess.run(
+                        ["icacls", path, "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                        capture_output=True, timeout=5, check=False,
+                    )
+        except Exception as e:
+            logger.warning(f"收紧文件权限失败({path}): {e}")
 
-            # 登录成功信号：context 中出现 sessionid / sid_tt cookie
+    async def check_qrcode_status(self, qr_uuid: str) -> Dict[str, Any]:
+        """检查二维码状态（带 TTL、新 Cookie 变化检测与真实登录态校验）"""
+        from ..core.web_client import DouyinWebClient, DouyinWebAPIError
+
+        page = self._login_pages.get(qr_uuid)
+        if not page or page.is_closed():
+            await self._cleanup_login_page(qr_uuid)
+            return {"status": "expired", "message": "二维码已过期"}
+
+        meta = self._login_page_meta.get(qr_uuid, {})
+        created_at = meta.get("created_at") or datetime.now()
+        if (datetime.now() - created_at).total_seconds() > self._QR_TTL_SECONDS:
+            await self._cleanup_login_page(qr_uuid)
+            return {"status": "expired", "message": "二维码已过期"}
+
+        try:
             cookies = await page.context.cookies()
-            names = {c.get("name") for c in cookies}
-            if "sessionid" in names or "sid_tt" in names:
-                # 登录成功，获取cookie
-                await self._save_login_cookies(cookies)
-
-                # 清理页面
-                await page.close()
-                if qr_uuid in self._login_pages:
-                    del self._login_pages[qr_uuid]
-
-                return {
-                    "status": "confirmed",
-                    "message": "登录成功",
-                    "cookies": cookies
-                }
+            baseline = meta.get("baseline_session") or {}
+            current_session = self._session_cookie_map(cookies)
+            # 必须是本次扫码产生的新 session（值发生变化或新增），而非残留 Cookie
+            changed_session = any(
+                current_session.get(k) and current_session.get(k) != baseline.get(k)
+                for k in self._SESSION_COOKIE_NAMES
+            )
+            if changed_session:
+                try:
+                    profile = await asyncio.wait_for(
+                        DouyinWebClient(page).get_user_profile(), timeout=15
+                    )
+                except (DouyinWebAPIError, asyncio.TimeoutError) as e:
+                    logger.warning(f"检测到新 Cookie 但登录态尚未生效: {e}")
+                    profile = None
+                if profile and (profile.get("sec_uid") or profile.get("nickname")):
+                    await self._save_login_cookies(cookies)
+                    await self._cleanup_login_page(qr_uuid)
+                    return {
+                        "status": "confirmed",
+                        "message": "登录成功",
+                        "cookies": cookies,
+                        "user_info": profile,
+                    }
 
             # 检查弹窗状态文案（已扫码/确认/过期）
             try:
@@ -270,18 +359,14 @@ class BrowserManager:
                     "message": "已扫码，请在手机上确认登录"
                 }
             if "过期" in status_text or "失效" in status_text or "刷新" in status_text:
-                await page.close()
-                if qr_uuid in self._login_pages:
-                    del self._login_pages[qr_uuid]
-                return {
-                    "status": "expired",
-                    "message": "二维码已过期"
-                }
+                await self._cleanup_login_page(qr_uuid)
+                return {"status": "expired", "message": "二维码已过期"}
 
-            return {
-                "status": "waiting",
-                "message": "等待扫码"
-            }
+            return {"status": "waiting", "message": "等待扫码"}
+
+        except Exception as e:
+            logger.error(f"检查二维码状态失败: {e}")
+            return {"status": "error", "message": f"检查状态失败: {e}"}
 
         except Exception as e:
             logger.error(f"检查二维码状态失败: {e}")
@@ -385,10 +470,14 @@ class BrowserManager:
             storage_dir = "data/sessions"
             os.makedirs(storage_dir, exist_ok=True)
             
-            # 保存cookie到文件
+            # 保存cookie到文件（原子写入 + 收紧权限）
             cookie_file = os.path.join(storage_dir, "douyin_cookies.json")
-            with open(cookie_file, 'w', encoding='utf-8') as f:
+            tmp_file = cookie_file + ".tmp"
+            with open(tmp_file, 'w', encoding='utf-8') as f:
                 json.dump(cookies, f, ensure_ascii=False, indent=2)
+            self._restrict_file_permissions(tmp_file)
+            os.replace(tmp_file, cookie_file)
+            self._restrict_file_permissions(cookie_file)
             
             logger.info(f"Cookie保存成功: {len(cookies)} 个")
             
@@ -467,90 +556,46 @@ class BrowserManager:
             }
 
     async def validate_login_status(self) -> bool:
-        """验证登录状态"""
+        """验证登录状态（通过内部 API 校验，不再依赖失效的 DOM 选择器）"""
+        from ..core.web_client import DouyinWebClient, DouyinWebAPIError
+
         try:
             await self._ensure_initialized()
-            
-            page = await self.context.new_page()
-            
-            # 使用更短的超时时间，如果网络有问题就快速失败
-            try:
-                await page.goto("https://www.douyin.com/user/self", wait_until="load", timeout=10000)
-            except:
-                # 如果访问失败，可能是网络问题，尝试访问主页
-                try:
-                    await page.goto("https://www.douyin.com", wait_until="load", timeout=10000)
-                    await page.close()
-                    return False  # 无法访问用户页面，认为未登录
-                except:
-                    await page.close()
-                    return False  # 完全无法访问
-            
-            # 检查是否跳转到登录页
-            current_url = page.url
-            if "passport" in current_url or "login" in current_url:
-                await page.close()
+            if not self._session_cookie_map(await self.context.cookies()):
                 return False
-            
-            # 检查用户信息元素
-            await page.wait_for_timeout(2000)  # 等待页面加载
-            user_element = await page.query_selector('.user-info, .profile, .nickname, .username, h1')
-            result = user_element is not None
-            
-            await page.close()
-            return result
-            
+            page = await self.context.new_page()
+            try:
+                await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=15000)
+                await page.wait_for_timeout(1500)
+                profile = await asyncio.wait_for(DouyinWebClient(page).get_user_profile(), timeout=15)
+                return bool(profile.get("sec_uid") or profile.get("nickname"))
+            except (DouyinWebAPIError, asyncio.TimeoutError):
+                return False
+            finally:
+                if not page.is_closed():
+                    await page.close()
         except Exception as e:
             logger.error(f"验证登录状态失败: {e}")
             return False
-    
+
     async def get_user_info(self) -> Optional[Dict[str, Any]]:
-        """获取当前登录用户信息"""
+        """获取当前登录用户信息（走内部 API）"""
+        from ..core.web_client import DouyinWebClient, DouyinWebAPIError
+
         try:
             await self._ensure_initialized()
-            
             page = await self.context.new_page()
-            await page.goto("https://www.douyin.com/user/self", wait_until="networkidle")
-            
-            if "passport" in page.url:
-                await page.close()
+            try:
+                await page.goto("https://www.douyin.com/", wait_until="domcontentloaded", timeout=15000)
+                await page.wait_for_timeout(1500)
+                return await asyncio.wait_for(DouyinWebClient(page).get_user_profile(), timeout=15)
+            except (DouyinWebAPIError, asyncio.TimeoutError):
                 return None
-            
-            # 获取用户信息
-            user_info = {}
-            
-            # 用户名
-            nickname_element = await page.query_selector('.nickname, .username')
-            if nickname_element:
-                user_info["nickname"] = await nickname_element.inner_text()
-            
-            # 头像
-            avatar_element = await page.query_selector('.avatar img')
-            if avatar_element:
-                user_info["avatar_url"] = await avatar_element.get_attribute('src')
-            
-            # 粉丝数等统计信息
-            stats_elements = await page.query_selector_all('.count-item')
-            for element in stats_elements:
-                label = await element.query_selector('.label')
-                count = await element.query_selector('.count')
-                if label and count:
-                    label_text = await label.inner_text()
-                    count_text = await count.inner_text()
-                    if "关注" in label_text:
-                        user_info["following_count"] = self._parse_count(count_text)
-                    elif "粉丝" in label_text:
-                        user_info["follower_count"] = self._parse_count(count_text)
-                    elif "获赞" in label_text:
-                        user_info["like_count"] = self._parse_count(count_text)
-            
-            await page.close()
-            return user_info if user_info else None
-            
+            finally:
+                if not page.is_closed():
+                    await page.close()
         except Exception as e:
             logger.error(f"获取用户信息失败: {e}")
-            if 'page' in locals():
-                await page.close()
             return None
     
     def _parse_count(self, count_text: str) -> int:

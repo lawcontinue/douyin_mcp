@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 from enum import Enum
 
-from sqlalchemy import Column, Integer, String, DateTime, Boolean, Text, JSON, Float, ForeignKey
+from sqlalchemy import Column, Integer, String, DateTime, Boolean, Text, JSON, Float, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import relationship
 from pydantic import BaseModel, Field
 
@@ -87,12 +87,15 @@ class VideoData(Base):
     """视频数据模型"""
     
     __tablename__ = "video_data"
+    __table_args__ = (
+        UniqueConstraint("monitor_task_id", "video_id", name="uq_video_task"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     monitor_task_id = Column(Integer, ForeignKey("monitor_tasks.id"), nullable=False, index=True)
     
     # 视频信息
-    video_id = Column(String(100), unique=True, index=True, nullable=False)
+    video_id = Column(String(100), index=True, nullable=False)
     video_url = Column(String(500), nullable=False)
     title = Column(Text, nullable=True)
     description = Column(Text, nullable=True)
@@ -129,13 +132,16 @@ class CommentData(Base):
     """评论数据模型"""
     
     __tablename__ = "comment_data"
+    __table_args__ = (
+        UniqueConstraint("monitor_task_id", "comment_id", name="uq_comment_task"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     monitor_task_id = Column(Integer, ForeignKey("monitor_tasks.id"), nullable=False, index=True)
     video_id = Column(Integer, ForeignKey("video_data.id"), nullable=True, index=True)
     
     # 评论信息
-    comment_id = Column(String(100), unique=True, index=True, nullable=False)
+    comment_id = Column(String(100), index=True, nullable=False)
     content = Column(Text, nullable=False)
     comment_type = Column(String(20), default=CommentType.COMMENT.value)
     

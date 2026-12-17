@@ -22,8 +22,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 
 from loguru import logger
 
@@ -43,12 +45,22 @@ class DouyinWebAPIError(Exception):
 
 # 在页面上下文中执行的取数脚本：抓取 → 解析 → 归一化 → 只回传小结果
 _FETCH_SCRIPT = """
-async ([url, mode]) => {
-    const resp = await fetch(url, {
-        credentials: 'include',
-        headers: {'referer': 'https://www.douyin.com/', 'accept': 'application/json'},
-    });
-    const text = await resp.text();
+async ([url, mode, timeoutMs]) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let resp, text;
+    try {
+        resp = await fetch(url, {
+            credentials: 'include',
+            signal: controller.signal,
+            headers: {'referer': 'https://www.douyin.com/', 'accept': 'application/json'},
+        });
+        text = await resp.text();
+    } catch (e) {
+        return {error: 'fetch-aborted-or-network', snippet: String(e).slice(0, 120)};
+    } finally {
+        clearTimeout(timer);
+    }
     if (resp.status !== 200) {
         return {error: 'HTTP ' + resp.status, snippet: text.slice(0, 120)};
     }
@@ -129,15 +141,22 @@ class DouyinWebClient:
         comments = await client.list_comments(videos[0]["aweme_id"])
     """
 
-    def __init__(self, page):
+    def __init__(self, page, timeout_seconds: float = 25.0):
         self.page = page
+        self.timeout_seconds = timeout_seconds
 
     async def _call(self, path: str, mode: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         url = path
         if params:
-            query = "&".join(f"{k}={v}" for k, v in params.items() if v is not None)
+            query = urlencode({k: v for k, v in params.items() if v is not None})
             url = f"{path}?{query}"
-        result = await self.page.evaluate(_FETCH_SCRIPT, [f"{_BASE}{url}", mode])
+        try:
+            result = await asyncio.wait_for(
+                self.page.evaluate(_FETCH_SCRIPT, [f"{_BASE}{url}", mode, int(self.timeout_seconds * 1000)]),
+                timeout=self.timeout_seconds + 2,
+            )
+        except asyncio.TimeoutError as e:
+            raise DouyinWebAPIError(f"请求超时（{self.timeout_seconds + 2}s）: {path}") from e
         if not isinstance(result, dict):
             raise DouyinWebAPIError(f"页面返回异常: {str(result)[:120]}")
         if result.get("error"):
@@ -189,7 +208,12 @@ class DouyinWebClient:
     async def list_comment_replies(
         self, item_id: str, item_type: int = 0, cursor: int = 0, count: int = 10
     ) -> Dict[str, Any]:
-        """获取某条评论下的回复列表。"""
+        """获取某条评论下的回复列表。
+
+        注意：平台该接口在部分环境会长时间不响应（Crit 实测挂起），
+        已加页面内 AbortController + Python evaluate 双重超时保护，
+        当前未接入自动回复链路。
+        """
         return await self._call(
             _COMMENT_REPLY_PATH,
             "replies",
