@@ -164,26 +164,35 @@ async def web_list_comments(video_id: str, count: int = 20) -> Dict[str, Any]:
         await bm.cleanup()
 
 
-def cli_capability_check() -> Dict[str, Any]:
+async def cli_capability_check() -> Dict[str, Any]:
     """探测 douyin-open-cli 各能力当前是否仍可用（一次读操作批量探测）"""
+    import asyncio
+
+    # 先从 video list 提取一个真实作品 ID，用于探测 comment_list
+    video_id = ""
+    vl = await asyncio.to_thread(run_cli, ["video", "list"], 45)
+    if vl.get("ok"):
+        inner = (vl.get("data") or {}).get("data") or {}
+        ids = inner.get("ItemIds") or []
+        if ids:
+            video_id = str(ids[0])
+    results = {"video_list": "available" if vl.get("ok") else "error"}
+
     probes = [
-        ("video_list", ["video", "list"]),
         ("user_favorites", ["user", "favorites"]),
         ("user_profile", ["user", "profile"]),
-        ("comment_list", ["comment", "list", "--video-id", "0", "--page-size", "1"]),
         ("search_video", ["search", "video", "--keyword", "test", "--count", "1"]),
         ("history_video", ["history", "video"]),
     ]
-    results = {}
+    if video_id:
+        probes.append(("comment_list", ["comment", "list", "--video-id", video_id, "--page-size", "1"]))
     for name, args in probes:
-        r = run_cli(args, timeout=45)
+        r = await asyncio.to_thread(run_cli, args, 45)
         if r.get("ok"):
             results[name] = "available"
         else:
             err = str(r.get("error") or r.get("data") or "")
-            if "28001056" in err or "已下线" in err:
-                results[name] = "offline"
-            elif "Unsupported path" in err:
+            if "28001056" in err or "已下线" in err or "Unsupported path" in err:
                 results[name] = "offline"
             else:
                 results[name] = "error: " + err[:80]
